@@ -20,7 +20,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$CollectorVersion = "0.2.0"
+$CollectorVersion = "0.3.0"
 
 function Get-PropertyValue {
     param($Object, [string]$Name)
@@ -134,37 +134,55 @@ foreach ($event in $events) {
 
 $startOrdinal = if ($null -ne $startEvent) { Convert-ToNumber (Get-PropertyValue $startEvent "ordinal") } else { $null }
 
-# Считаем usage всех модельных обращений внутри текущего хода.
-# Один пользовательский ход может включать несколько ответов модели вокруг tool calls.
-$turnTokenEvents = @()
-foreach ($event in $tokenEvents) {
-    $ordinal = Convert-ToNumber (Get-PropertyValue $event "ordinal")
-    if ($null -ne $completeOrdinal -and $null -ne $ordinal -and $ordinal -gt $completeOrdinal) { continue }
-    if ($null -ne $startOrdinal) {
-        if ($null -ne $ordinal -and $ordinal -lt $startOrdinal) { continue }
+# Определяем границы хода по порядку строк JSONL, а не по ordinal:
+# в некоторых версиях журнала ordinal отсутствует.
+$completeIndex = -1
+for ($i = $events.Count - 1; $i -ge 0; $i--) {
+    if ($events[$i].type -eq "event_msg" -and
+        (Get-PropertyValue $events[$i].payload "type") -eq "task_complete") {
+        $completeIndex = $i
+        break
     }
-    $turnTokenEvents += $event
 }
-if ($null -eq $startOrdinal) {
-    # Без начала хода нельзя безопасно суммировать события: это может захватить всю сессию.
-    $turnTokenEvents = @()
+if ($completeIndex -lt 0) {
+    throw "Не удалось определить позицию task_complete в журнале."
+}
+
+$startIndex = -1
+for ($i = $completeIndex - 1; $i -ge 0; $i--) {
+    if ($events[$i].type -eq "event_msg" -and
+        (Get-PropertyValue $events[$i].payload "type") -eq "task_started") {
+        $startIndex = $i
+        break
+    }
+    # Не пересекаем границу предыдущего завершённого хода.
+    if ($events[$i].type -eq "event_msg" -and
+        (Get-PropertyValue $events[$i].payload "type") -eq "task_complete") {
+        break
+    }
+}
+
+$turnStartIndex = if ($startIndex -ge 0) { $startIndex } else { -1 }
+$turnTokenEvents = @()
+for ($i = ($turnStartIndex + 1); $i -le $completeIndex; $i++) {
+    if ($events[$i].type -eq "event_msg" -and
+        (Get-PropertyValue $events[$i].payload "type") -eq "token_count") {
+        $turnTokenEvents += $events[$i]
+    }
 }
 
 $finalTokenEvent = $null
 $previousTokenEvent = $null
-foreach ($event in $tokenEvents) {
-    $ordinal = Convert-ToNumber (Get-PropertyValue $event "ordinal")
-    if ($null -ne $completeOrdinal -and $null -ne $ordinal -and $ordinal -le $completeOrdinal) {
-        $finalTokenEvent = $event
-        if ($null -ne $startOrdinal -and $ordinal -lt $startOrdinal) {
-            $previousTokenEvent = $event
-        }
-    }
+$finalInfo = $null
+$finalTotal = $null
+$previousTotal = $null
+foreach ($event in $turnTokenEvents) {
+    $finalTokenEvent = $event
 }
-
-$finalInfo = if ($null -ne $finalTokenEvent) { $finalTokenEvent.payload.info } else { $null }
-$finalTotal = if ($null -ne $finalInfo) { $finalInfo.total_token_usage } else { $null }
-$previousTotal = if ($null -ne $previousTokenEvent) { $previousTokenEvent.payload.info.total_token_usage } else { $null }
+if ($null -ne $finalTokenEvent) {
+    $finalInfo = Get-PropertyValue $finalTokenEvent.payload "info"
+    $finalTotal = Get-PropertyValue $finalInfo "total_token_usage"
+}
 
 $metrics = @{
     input_tokens = $null
@@ -199,7 +217,6 @@ $usageCounts = @{
     total_tokens = 0
 }
 
-# Предпочтительный способ: сложить last_token_usage каждого token_count внутри хода.
 foreach ($event in $turnTokenEvents) {
     $info = Get-PropertyValue $event.payload "info"
     $usage = Get-PropertyValue $info "last_token_usage"
@@ -222,55 +239,22 @@ if ($turnTokenEvents.Count -gt 0 -and $usageCounts.total_tokens -gt 0) {
         }
     }
     $tokenUsageMethod = "sum_last_token_usage_within_turn"
-    if ($null -ne $startOrdinal) {
+    if ($startIndex -ge 0) {
         $tokenUsageCompleteness = "complete"
-        $measurementNotes.Add("Token usage is the sum of last_token_usage snapshots within the selected task_started/task_complete boundaries.")
+        $measurementNotes.Add("Summed last_token_usage from token_count events between task_started and task_complete, using JSONL event order.")
     } else {
         $tokenUsageCompleteness = "partial"
-        $measurementNotes.Add("The task_started boundary was not found. Token usage was summed from available token_count events up to task_complete and may include earlier activity.")
+        $measurementNotes.Add("task_started was not found before the selected task_complete. Token usage is bounded by the previous task_complete or session start and may include extra activity.")
     }
-} elseif ($null -ne $finalTotal -and $null -ne $previousTotal) {
-    # Резервный вариант: разница накопительных счётчиков между снимками.
-    foreach ($key in @("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens", "total_tokens")) {
-        $endValue = Convert-ToNumber (Get-PropertyValue $finalTotal $key)
-        $startValue = Convert-ToNumber (Get-PropertyValue $previousTotal $key)
-        if ($null -ne $endValue -and $null -ne $startValue) {
-            $delta = [math]::Max(0, ($endValue - $startValue))
-            switch ($key) {
-                "input_tokens" { $metrics.input_tokens = [long]$delta }
-                "cached_input_tokens" { $metrics.cached_input_tokens = [long]$delta }
-                "output_tokens" { $metrics.output_tokens = [long]$delta }
-                "reasoning_output_tokens" { $metrics.reasoning_tokens = [long]$delta }
-                "total_tokens" { $metrics.total_tokens = [long]$delta }
-            }
-        }
-    }
-    $tokenUsageMethod = "cumulative_snapshot_delta"
-    $tokenUsageCompleteness = "complete"
-    $measurementNotes.Add("Token usage calculated as the delta between cumulative session snapshots because per-response usage was unavailable.")
-} elseif ($null -ne $finalInfo -and $null -ne $finalInfo.last_token_usage) {
-    # Не выдаём последний API-вызов за полный расход всего пользовательского хода.
-    $lastUsage = $finalInfo.last_token_usage
-    $metrics.input_tokens = Convert-ToNumber (Get-PropertyValue $lastUsage "input_tokens")
-    $metrics.cached_input_tokens = Convert-ToNumber (Get-PropertyValue $lastUsage "cached_input_tokens")
-    $metrics.output_tokens = Convert-ToNumber (Get-PropertyValue $lastUsage "output_tokens")
-    $metrics.reasoning_tokens = Convert-ToNumber (Get-PropertyValue $lastUsage "reasoning_output_tokens")
-    $metrics.total_tokens = Convert-ToNumber (Get-PropertyValue $lastUsage "total_tokens")
-    $tokenUsageMethod = "final_response_only"
-    $tokenUsageCompleteness = "partial"
-    $measurementNotes.Add("Only the final model response usage was available. These values are partial and must not be treated as the total usage of the user turn.")
 } else {
-    $measurementNotes.Add("Token usage could not be extracted from the selected turn.")
+    $measurementNotes.Add("No usable last_token_usage records were found between the selected task boundaries.")
 }
 
 # Tool-call events are counted only when represented explicitly in the JSONL event stream.
 $callTypes = @("function_call", "mcp_tool_call", "local_shell_call", "custom_tool_call", "web_search_call", "tool_call")
 $toolEvents = @()
-foreach ($event in $events) {
-    $ordinal = Convert-ToNumber (Get-PropertyValue $event "ordinal")
-    if ($null -ne $completeOrdinal -and $null -ne $ordinal -and $ordinal -gt $completeOrdinal) { continue }
-    if ($null -ne $startOrdinal -and $null -ne $ordinal -and $ordinal -lt $startOrdinal) { continue }
-
+for ($eventIndex = ($turnStartIndex + 1); $eventIndex -le $completeIndex; $eventIndex++) {
+    $event = $events[$eventIndex]
     $payload = $event.payload
     $payloadType = Get-PropertyValue $payload "type"
     $eventTurnId = Get-PropertyValue $payload "turn_id"
