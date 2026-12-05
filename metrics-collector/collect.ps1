@@ -145,6 +145,10 @@ foreach ($event in $tokenEvents) {
     }
     $turnTokenEvents += $event
 }
+if ($null -eq $startOrdinal) {
+    # Без начала хода нельзя безопасно суммировать события: это может захватить всю сессию.
+    $turnTokenEvents = @()
+}
 
 $finalTokenEvent = $null
 $previousTokenEvent = $null
