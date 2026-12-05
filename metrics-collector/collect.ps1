@@ -20,7 +20,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$CollectorVersion = "0.1.0"
+$CollectorVersion = "0.2.0"
 
 function Get-PropertyValue {
     param($Object, [string]$Name)
@@ -134,11 +134,18 @@ foreach ($event in $events) {
 
 $startOrdinal = if ($null -ne $startEvent) { Convert-ToNumber (Get-PropertyValue $startEvent "ordinal") } else { $null }
 
-# Берём последний token_count до task_complete и предыдущий накопительный snapshot до старта хода.
-$tokenEvents = @($events | Where-Object {
-    $_.type -eq "event_msg" -and
-    (Get-PropertyValue $_.payload "type") -eq "token_count"
-})
+# Считаем usage всех модельных обращений внутри текущего хода.
+# Один пользовательский ход может включать несколько ответов модели вокруг tool calls.
+$turnTokenEvents = @()
+foreach ($event in $tokenEvents) {
+    $ordinal = Convert-ToNumber (Get-PropertyValue $event "ordinal")
+    if ($null -ne $completeOrdinal -and $null -ne $ordinal -and $ordinal -gt $completeOrdinal) { continue }
+    if ($null -ne $startOrdinal) {
+        if ($null -ne $ordinal -and $ordinal -lt $startOrdinal) { continue }
+    }
+    $turnTokenEvents += $event
+}
+
 $finalTokenEvent = $null
 $previousTokenEvent = $null
 foreach ($event in $tokenEvents) {
@@ -149,9 +156,6 @@ foreach ($event in $tokenEvents) {
             $previousTokenEvent = $event
         }
     }
-}
-if ($null -eq $finalTokenEvent -and $tokenEvents.Count -gt 0) {
-    $finalTokenEvent = $tokenEvents[-1]
 }
 
 $finalInfo = if ($null -ne $finalTokenEvent) { $finalTokenEvent.payload.info } else { $null }
@@ -166,39 +170,93 @@ $metrics = @{
     total_tokens = $null
 }
 $measurementNotes = New-Object System.Collections.Generic.List[string]
+$tokenUsageMethod = "unavailable"
+$tokenUsageCompleteness = "unavailable"
 
-if ($null -ne $finalTotal) {
-    if ($null -ne $previousTotal) {
-        foreach ($key in @("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens", "total_tokens")) {
-            $endValue = Convert-ToNumber (Get-PropertyValue $finalTotal $key)
-            $startValue = Convert-ToNumber (Get-PropertyValue $previousTotal $key)
-            if ($null -ne $endValue -and $null -ne $startValue) {
-                $delta = [math]::Max(0, ($endValue - $startValue))
-                switch ($key) {
-                    "input_tokens" { $metrics.input_tokens = [long]$delta }
-                    "cached_input_tokens" { $metrics.cached_input_tokens = [long]$delta }
-                    "output_tokens" { $metrics.output_tokens = [long]$delta }
-                    "reasoning_output_tokens" { $metrics.reasoning_tokens = [long]$delta }
-                    "total_tokens" { $metrics.total_tokens = [long]$delta }
-                }
-            }
-        }
-        $measurementNotes.Add("Token usage calculated as the delta between cumulative session snapshots.")
-    } else {
-        $lastUsage = if ($null -ne $finalInfo) { $finalInfo.last_token_usage } else { $null }
-        if ($null -ne $lastUsage) {
-            $metrics.input_tokens = Convert-ToNumber (Get-PropertyValue $lastUsage "input_tokens")
-            $metrics.cached_input_tokens = Convert-ToNumber (Get-PropertyValue $lastUsage "cached_input_tokens")
-            $metrics.output_tokens = Convert-ToNumber (Get-PropertyValue $lastUsage "output_tokens")
-            $metrics.reasoning_tokens = Convert-ToNumber (Get-PropertyValue $lastUsage "reasoning_output_tokens")
-            $metrics.total_tokens = Convert-ToNumber (Get-PropertyValue $lastUsage "total_tokens")
-            $measurementNotes.Add("No previous token snapshot found; values use last_token_usage and may represent only the final model response.")
-        } else {
-            $measurementNotes.Add("Token usage fields were not present in the selected log.")
+$usageKeys = @{
+    input_tokens = "input_tokens"
+    cached_input_tokens = "cached_input_tokens"
+    output_tokens = "output_tokens"
+    reasoning_tokens = "reasoning_output_tokens"
+    total_tokens = "total_tokens"
+}
+$usageSums = @{
+    input_tokens = [long]0
+    cached_input_tokens = [long]0
+    output_tokens = [long]0
+    reasoning_tokens = [long]0
+    total_tokens = [long]0
+}
+$usageCounts = @{
+    input_tokens = 0
+    cached_input_tokens = 0
+    output_tokens = 0
+    reasoning_tokens = 0
+    total_tokens = 0
+}
+
+# Предпочтительный способ: сложить last_token_usage каждого token_count внутри хода.
+foreach ($event in $turnTokenEvents) {
+    $info = Get-PropertyValue $event.payload "info"
+    $usage = Get-PropertyValue $info "last_token_usage"
+    if ($null -eq $usage) { continue }
+
+    foreach ($metricName in $usageKeys.Keys) {
+        $sourceName = $usageKeys[$metricName]
+        $value = Convert-ToNumber (Get-PropertyValue $usage $sourceName)
+        if ($null -ne $value) {
+            $usageSums[$metricName] += [long]$value
+            $usageCounts[$metricName]++
         }
     }
+}
+
+if ($turnTokenEvents.Count -gt 0 -and $usageCounts.total_tokens -gt 0) {
+    foreach ($metricName in $usageKeys.Keys) {
+        if ($usageCounts[$metricName] -gt 0) {
+            $metrics[$metricName] = $usageSums[$metricName]
+        }
+    }
+    $tokenUsageMethod = "sum_last_token_usage_within_turn"
+    if ($null -ne $startOrdinal) {
+        $tokenUsageCompleteness = "complete"
+        $measurementNotes.Add("Token usage is the sum of last_token_usage snapshots within the selected task_started/task_complete boundaries.")
+    } else {
+        $tokenUsageCompleteness = "partial"
+        $measurementNotes.Add("The task_started boundary was not found. Token usage was summed from available token_count events up to task_complete and may include earlier activity.")
+    }
+} elseif ($null -ne $finalTotal -and $null -ne $previousTotal) {
+    # Резервный вариант: разница накопительных счётчиков между снимками.
+    foreach ($key in @("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens", "total_tokens")) {
+        $endValue = Convert-ToNumber (Get-PropertyValue $finalTotal $key)
+        $startValue = Convert-ToNumber (Get-PropertyValue $previousTotal $key)
+        if ($null -ne $endValue -and $null -ne $startValue) {
+            $delta = [math]::Max(0, ($endValue - $startValue))
+            switch ($key) {
+                "input_tokens" { $metrics.input_tokens = [long]$delta }
+                "cached_input_tokens" { $metrics.cached_input_tokens = [long]$delta }
+                "output_tokens" { $metrics.output_tokens = [long]$delta }
+                "reasoning_output_tokens" { $metrics.reasoning_tokens = [long]$delta }
+                "total_tokens" { $metrics.total_tokens = [long]$delta }
+            }
+        }
+    }
+    $tokenUsageMethod = "cumulative_snapshot_delta"
+    $tokenUsageCompleteness = "complete"
+    $measurementNotes.Add("Token usage calculated as the delta between cumulative session snapshots because per-response usage was unavailable.")
+} elseif ($null -ne $finalInfo -and $null -ne $finalInfo.last_token_usage) {
+    # Не выдаём последний API-вызов за полный расход всего пользовательского хода.
+    $lastUsage = $finalInfo.last_token_usage
+    $metrics.input_tokens = Convert-ToNumber (Get-PropertyValue $lastUsage "input_tokens")
+    $metrics.cached_input_tokens = Convert-ToNumber (Get-PropertyValue $lastUsage "cached_input_tokens")
+    $metrics.output_tokens = Convert-ToNumber (Get-PropertyValue $lastUsage "output_tokens")
+    $metrics.reasoning_tokens = Convert-ToNumber (Get-PropertyValue $lastUsage "reasoning_output_tokens")
+    $metrics.total_tokens = Convert-ToNumber (Get-PropertyValue $lastUsage "total_tokens")
+    $tokenUsageMethod = "final_response_only"
+    $tokenUsageCompleteness = "partial"
+    $measurementNotes.Add("Only the final model response usage was available. These values are partial and must not be treated as the total usage of the user turn.")
 } else {
-    $measurementNotes.Add("No token_count snapshot found before task completion.")
+    $measurementNotes.Add("Token usage could not be extracted from the selected turn.")
 }
 
 # Tool-call events are counted only when represented explicitly in the JSONL event stream.
@@ -297,6 +355,7 @@ $report = [ordered]@{
         output_tokens = $metrics.output_tokens
         reasoning_tokens = $metrics.reasoning_tokens
         total_tokens = $metrics.total_tokens
+        token_usage_completeness = $tokenUsageCompleteness
         duration_ms = $durationMs
         tool_calls = $toolEvents.Count
         tool_call_count_method = "explicit_response_item_events"
@@ -306,7 +365,8 @@ $report = [ordered]@{
     measurement_notes = @($measurementNotes)
     source = @{
         log_file_name = $sessionFile.Name
-        token_usage_method = if ($null -ne $previousTotal) { "cumulative_snapshot_delta" } else { "last_token_usage_fallback" }
+        token_usage_method = $tokenUsageMethod
+        token_usage_completeness = $tokenUsageCompleteness
         raw_conversation_copied = $false
     }
 }
@@ -324,5 +384,6 @@ Write-Host "Input:       $($metrics.input_tokens)"
 Write-Host "Cached:      $($metrics.cached_input_tokens)"
 Write-Host "Output:      $($metrics.output_tokens)"
 Write-Host "Reasoning:   $($metrics.reasoning_tokens)"
+Write-Host "Token data:  $tokenUsageCompleteness ($tokenUsageMethod)"
 Write-Host "Tool calls:  $($toolEvents.Count)"
 Write-Host "Duration:    $durationMs ms"
