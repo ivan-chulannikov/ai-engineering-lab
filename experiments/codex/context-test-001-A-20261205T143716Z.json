@@ -1,0 +1,36 @@
+﻿{
+    "schema_version":  "1.0",
+    "collector_version":  "0.1.0",
+    "experiment_id":  "context-test-001",
+    "variant":  "A",
+    "collected_at_utc":  "2026-12-05T14:37:16.7193308Z",
+    "provider":  "codex",
+    "model":  "gpt-6.1-sol",
+    "reasoning_effort":  "low",
+    "project_path":  "C:\\Users\\ivan\\Documents\\ai-review-platform",
+    "session_id":  "rollout-2026-12-05T17-35-53-01a246a2-0607-7a80-bc28-6d12c097a2df",
+    "turn_id":  "01a246a2-7dce-7ab3-8563-ff6092953bf8",
+    "status":  "completed",
+    "metrics":  {
+                    "input_tokens":  22841,
+                    "cached_input_tokens":  20992,
+                    "output_tokens":  1106,
+                    "reasoning_tokens":  0,
+                    "total_tokens":  23947,
+                    "duration_ms":  40046,
+                    "tool_calls":  3,
+                    "tool_call_count_method":  "explicit_response_item_events",
+                    "tool_calls_by_type":  {
+                                               "exec":  3
+                                           },
+                    "tool_errors":  0
+                },
+    "measurement_notes":  [
+                              "No previous token snapshot found; values use last_token_usage and may represent only the final model response."
+                          ],
+    "source":  {
+                   "raw_conversation_copied":  false,
+                   "token_usage_method":  "last_token_usage_fallback",
+                   "log_file_name":  "rollout-2026-12-05T17-35-53-01a246a2-0607-7a80-bc28-6d12c097a2df.jsonl"
+               }
+}
